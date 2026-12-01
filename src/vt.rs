@@ -74,12 +74,21 @@ struct Style {
 #[repr(C)]
 union ScrollValue {
     delta: isize,
+    row: usize,
     padding: [u64; 2],
 }
 #[repr(C)]
 struct Scroll {
     tag: i32,
     value: ScrollValue,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ScrollInfo {
+    pub total: u64,
+    pub offset: u64,
+    pub len: u64,
 }
 
 #[repr(C)]
@@ -245,6 +254,7 @@ pub struct Snapshot {
     pub cursor_columns: u16,
     pub cursor_color: Color,
     pub cursor_style: i32,
+    pub scrollbar: ScrollInfo,
 }
 
 pub struct Engine {
@@ -673,6 +683,20 @@ impl Engine {
         };
     }
 
+    pub fn scroll_to_row(&mut self, row: u64) -> Result<(), String> {
+        let row = usize::try_from(row).map_err(|_| "Scroll row is out of range".to_owned())?;
+        // SAFETY: ROW (3) selects size_t; VT clamps to its scrollable row space.
+        check(unsafe {
+            (self.api.ghostty_terminal_scroll_viewport)(
+                self.terminal,
+                Scroll {
+                    tag: 3,
+                    value: ScrollValue { row },
+                },
+            )
+        })
+    }
+
     pub fn colors(&mut self, foreground: Color, background: Color) -> Result<(), String> {
         // SAFETY: color options accept GhosttyColorRgb pointers and copy them.
         unsafe {
@@ -713,6 +737,11 @@ impl Engine {
                 cwd: self.cwd()?,
                 ..Snapshot::default()
             };
+            check((self.api.ghostty_terminal_get)(
+                self.terminal,
+                9, // SCROLLBAR: three uint64_t values (total, offset, len).
+                (&mut snapshot.scrollbar as *mut ScrollInfo).cast(),
+            ))?;
             let mut foreground = Color::default();
             self.state_get(5, &mut snapshot.background)?;
             self.state_get(6, &mut foreground)?;

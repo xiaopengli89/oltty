@@ -907,6 +907,7 @@ impl TerminalWorkspace {
                     .workspace
                     .active()
                     .is_some_and(|tab| tab.active_pane == id);
+                let scrollbar_terminal = terminal.clone();
                 let pane = div()
                     .id(("pane", id))
                     .relative()
@@ -941,6 +942,18 @@ impl TerminalWorkspace {
                                 cx.notify();
                             }
                         }),
+                    )
+                    // Supply the panel's right edge; vertical scrollbar limits
+                    // still come from the character grid's padded bounds.
+                    .child(
+                        canvas(
+                            move |bounds, _, cx| {
+                                scrollbar_terminal.read(cx).set_scrollbar_bounds(bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
                     )
                     .child(terminal.clone());
                 let pane = pane.child(

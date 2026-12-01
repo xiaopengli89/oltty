@@ -14,6 +14,8 @@ pub const SELECTION_BACKGROUND: u32 = 0xe0e3e9;
 pub const SELECTION_FOREGROUND: u32 = 0x191d24;
 pub const PANEL_GAP: f32 = 10.;
 pub const PANEL_RADIUS: f32 = 12.;
+pub const PANEL_SCROLLBAR_RIGHT_INSET: f32 = 4.;
+pub const PANEL_SCROLLBAR_RADIUS: f32 = 4.;
 pub const PANEL_TOP_GAP: f32 = 0.;
 pub const TAB_VERTICAL_PADDING: f32 = 4.;
 /// A thin glyph shadow, independent of foreground and background opacity.

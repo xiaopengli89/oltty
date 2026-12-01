@@ -1,14 +1,17 @@
 //! PTY session and GPUI-only renderer. No platform window handles or native views.
 use std::{
+    cell::Cell as StateCell,
     io::{Read, Write},
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::mpsc,
     thread,
 };
 
 use gpui::{prelude::*, *};
 use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use oltty::config::MacosOptionAsAlt;
 use portable_pty::{ChildKiller, CommandBuilder, PtySize};
 
@@ -258,6 +261,98 @@ impl GridLayout {
     }
 }
 
+#[derive(Clone)]
+struct TerminalScrollHandle(Rc<StateCell<TerminalScrollState>>);
+
+#[derive(Clone, Copy, Default)]
+struct TerminalScrollState {
+    // Vertical track limits follow the grid; horizontal placement follows the panel.
+    bounds: Bounds<Pixels>,
+    panel_bounds: Option<Bounds<Pixels>>,
+    info: vt::ScrollInfo,
+    line_height: f32,
+    requested_row: Option<u64>,
+}
+
+impl TerminalScrollHandle {
+    fn new(info: vt::ScrollInfo, line_height: f32) -> Self {
+        Self(Rc::new(StateCell::new(TerminalScrollState {
+            info,
+            line_height,
+            ..TerminalScrollState::default()
+        })))
+    }
+
+    fn update(&self, info: vt::ScrollInfo, bounds: Bounds<Pixels>, line_height: f32) {
+        let mut state = self.0.get();
+        state.info = info;
+        state.bounds = bounds;
+        state.line_height = line_height;
+        self.0.set(state);
+    }
+
+    fn set_panel_bounds(&self, bounds: Bounds<Pixels>) {
+        let mut state = self.0.get();
+        state.panel_bounds = Some(bounds);
+        self.0.set(state);
+    }
+
+    fn take_requested_row(&self) -> Option<u64> {
+        let mut state = self.0.get();
+        let row = state.requested_row.take();
+        self.0.set(state);
+        row
+    }
+}
+
+impl ScrollbarHandle for TerminalScrollHandle {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        let state = self.0.get();
+        let mut bounds = state.bounds;
+        if let Some(panel) = state.panel_bounds {
+            let right = panel.origin.x + panel.size.width
+                - px(crate::appearance::PANEL_SCROLLBAR_RIGHT_INSET);
+            bounds.size.width = (right - bounds.origin.x).max(px(0.));
+        }
+        bounds
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        let state = self.0.get();
+        let row = state
+            .requested_row
+            .unwrap_or(state.info.offset)
+            .min(state.info.total.saturating_sub(state.info.len));
+        point(px(0.), px(-(row as f32) * state.line_height.max(1.)))
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        let y = f32::from(offset.y);
+        if !y.is_finite() {
+            return;
+        }
+        let mut state = self.0.get();
+        let max = state.info.total.saturating_sub(state.info.len);
+        let row = (-y / state.line_height.max(1.))
+            .round()
+            .clamp(0., max as f32) as u64;
+        state.requested_row = (row != state.info.offset).then_some(row);
+        self.0.set(state);
+        // The built-in scrollbar notifies the containing view. Apply this row
+        // in Terminal::render, never mutate VT from scrollbar paint callbacks.
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        let state = self.0.get();
+        let viewport = self.viewport_bounds();
+        let extra_rows = state.info.total.saturating_sub(state.info.len);
+        size(
+            viewport.size.width,
+            viewport.size.height + px(extra_rows as f32 * state.line_height.max(1.)),
+        )
+    }
+}
+
 pub struct Terminal {
     engine: Engine,
     macos_option_as_alt: MacosOptionAsAlt,
@@ -274,6 +369,7 @@ pub struct Terminal {
     marked: String,
     marked_selection: Range<usize>,
     scroll_remainder: f32,
+    scrollbar: TerminalScrollHandle,
     selection_dragging: bool,
     selection_pointer: Option<Point<Pixels>>,
     error: Option<String>,
@@ -303,6 +399,7 @@ impl Terminal {
         )?;
         let snapshot = engine.snapshot()?;
         let line_height = grid_line_height(cx.theme().mono_font_size);
+        let scrollbar = TerminalScrollHandle::new(snapshot.scrollbar, line_height);
         let pending_session = PendingSession {
             shell: shell.into(),
             command: command.map(Into::into),
@@ -325,6 +422,7 @@ impl Terminal {
             marked: String::new(),
             marked_selection: 0..0,
             scroll_remainder: 0.,
+            scrollbar,
             selection_dragging: false,
             selection_pointer: None,
             error: None,
@@ -416,6 +514,10 @@ impl Terminal {
         color(self.snapshot.background).opacity(crate::appearance::PANEL_OPACITY)
     }
 
+    pub fn set_scrollbar_bounds(&self, bounds: Bounds<Pixels>) {
+        self.scrollbar.set_panel_bounds(bounds);
+    }
+
     fn write(&mut self, bytes: Vec<u8>) {
         if !bytes.is_empty() && !self.exited {
             if let Some(session) = &self.session {
@@ -431,9 +533,13 @@ impl Terminal {
             Ok(snapshot) => self.snapshot = snapshot,
             Err(error) => self.error = Some(error),
         }
+        self.scrollbar
+            .update(self.snapshot.scrollbar, self.bounds, self.line_height);
     }
 
     fn clear_selection(&mut self) {
+        // User input/clicks must not be followed by an older scrollbar request.
+        let _ = self.scrollbar.take_requested_row();
         self.selection_dragging = false;
         self.selection_pointer = None;
         if let Err(error) = self.engine.clear_selection() {
@@ -542,6 +648,8 @@ impl Terminal {
         cx: &mut Context<Self>,
     ) {
         self.bounds = bounds;
+        self.scrollbar
+            .update(self.snapshot.scrollbar, bounds, self.line_height);
         self.layout_size = None;
         // These are the canvas's final content bounds from GPUI prepaint,
         // after pane padding, split layout and font measurement, not window bounds.
@@ -833,11 +941,19 @@ fn grid_line_height(font_size: Pixels) -> f32 {
 
 impl Render for Terminal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(row) = self.scrollbar.take_requested_row() {
+            if let Err(error) = self.engine.scroll_to_row(row) {
+                self.error = Some(error);
+            }
+            self.refresh();
+        }
         let typeface = font(cx.theme().mono_font_family.clone());
         let measure_font = typeface.clone();
         let font_size = f32::from(cx.theme().mono_font_size);
         let line_height = grid_line_height(px(font_size));
         self.line_height = line_height;
+        self.scrollbar
+            .update(self.snapshot.scrollbar, self.bounds, line_height);
         let theme = (
             from_theme(cx.theme().foreground),
             // The VT default background belongs to the panel surface, not the
@@ -1150,6 +1266,20 @@ impl Render for Terminal {
                     },
                 )
                 .size_full(),
+            )
+            .child(
+                Scrollbar::vertical(&self.scrollbar)
+                    .id("terminal-history-scrollbar")
+                    .mode(ScrollbarMode::Hover)
+                    .styles(|styles| {
+                        // Split axes through viewport bounds: grid top/bottom,
+                        // panel right minus a small gap. No extra vertical inset.
+                        let radius = px(crate::appearance::PANEL_SCROLLBAR_RADIUS);
+                        styles
+                            .thumb(|style| style.inset(px(0.)).radius(radius))
+                            .thumb_hover(|style| style.inset(px(0.)).radius(radius))
+                            .thumb_active(|style| style.inset(px(0.)).radius(radius))
+                    }),
             );
         if let Some(message) = self
             .error
