@@ -199,6 +199,9 @@ pub fn run() {
             })
             .detach();
             let mut titlebar = TitleBar::title_bar_options();
+            // Windows taskbar and Win+Tab previews use the native window title
+            // even though the visible title bar is custom-drawn.
+            titlebar.title = Some("Oltty".into());
             if cfg!(target_os = "macos") {
                 titlebar.traffic_light_position = Some(point(
                     px(12.),
