@@ -36,9 +36,10 @@ shell ⇄ PTY / Windows ConPTY
   可在 src/terminal.rs 的 grid_line_height 中调整 1.2，所有行距／光标／PTY 尺寸共用该值。
   网格行高按逻辑像素向上取整，列宽对齐物理像素。macOS 按逻辑点处理，
   其他平台按 96 DPI 转换，再由 GPUI 处理窗口缩放。
-  配置按 XDG 目录、macOS Application Support 目录顺序读取，旧 config 在 config.ghostty 前；
+  配置按 XDG 目录、Windows `%LOCALAPPDATA%\ghostty`、macOS Application Support 目录顺序读取，旧 config 在 config.ghostty 前；
   支持带引号字体名、相对路径／~/ 的 config-file 引用、可选引用和循环保护。
-  接入字体、背景图片和 macos-option-as-alt，不加载 Ghostty GUI 主题或其他设置；重复字体族取第一个作为主字体，
+  接入字体、背景图片、command 和 macos-option-as-alt，不加载 Ghostty GUI 主题或其他设置；重复字体族取第一个作为主字体，
+  command 默认及 shell: 前缀通过当前 shell 执行，direct: 前缀直接启动指定的可执行文件；配置重载仅影响新会话。
   字形回退由 GPUI 处理，未接入 font-feature／font-variation 或独立粗斜体字体配置。
   找不到配置时使用 Menlo／Consolas／monospace，终端缺省 12pt；修改后可通过 Reload Config 重新加载。
   基础前景／背景使用固定暗色主题，程序的 OSC 颜色覆盖仍由 VT 引擎处理。

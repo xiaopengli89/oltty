@@ -8,14 +8,15 @@ use crate::{
         NEW_TAB_BUTTON_GAP, NEW_TAB_ICON_SIZE, PANEL_GAP, PANEL_RADIUS, PANEL_TOP_GAP,
         TAB_BACKGROUND, TAB_DIRECTORY_MAX_WIDTH, TAB_DIRECTORY_MIN_WIDTH, TAB_DIRECTORY_SIDE_GAP,
         TAB_OPACITY, TAB_PREFERRED_WIDTH, TAB_SELECTED_BACKGROUND, TAB_SELECTED_OPACITY,
-        TAB_UNDERLINE_COLOR, TITLE_BAR_DRAG_GAP, WINDOW_BACKGROUND, abbreviate_home, tab_directory,
-        tab_height, title_bar_height, traffic_light_y,
+        TAB_UNDERLINE_COLOR, TITLE_BAR_DRAG_GAP, TRAFFIC_LIGHTS_RIGHT, WINDOW_BACKGROUND,
+        abbreviate_home, tab_directory, tab_height, title_bar_height, traffic_light_y,
     },
-    terminal::{MetadataChanged, Terminal},
+    terminal::{Terminal, TerminalEvent},
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Sizable, Size as ComponentSize, Theme, ThemeMode, TitleBar,
+    ActiveTheme, Icon, IconName, Sizable, Size as ComponentSize, TITLE_BAR_HEIGHT, Theme,
+    ThemeMode, TitleBar,
     button::{Button, ButtonCustomVariant, ButtonVariants},
     kbd::Kbd,
     menu::DropdownMenu,
@@ -56,6 +57,19 @@ fn apply_typography(config: &GhosttyConfig, cx: &mut App) {
     });
 }
 
+fn default_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
+            } else {
+                "/bin/sh".into()
+            }
+        })
+}
+
 fn validate_background(mut background: BackgroundImage) -> BackgroundImage {
     if let Some(path) = &background.path {
         if !path.is_file() {
@@ -85,16 +99,18 @@ pub fn run() {
                 theme.background =
                     Hsla::from(rgb(TAB_SELECTED_BACKGROUND)).opacity(TAB_SELECTED_OPACITY);
                 theme.foreground = rgb(0xd4d7dd).into();
-                // No color changes on hover or press.
                 // Underline uses the primary token, not a selected background.
                 theme.primary = rgb(TAB_UNDERLINE_COLOR).into();
                 theme.primary_hover = theme.primary;
                 theme.primary_active = theme.primary;
                 theme.primary_foreground = rgb(0xe0e3e9).into();
                 theme.secondary = Hsla::from(rgb(TAB_BACKGROUND)).opacity(TAB_OPACITY);
-                theme.secondary_hover = theme.secondary;
-                theme.secondary_active = theme.secondary;
+                theme.secondary_hover = rgb(0x303844).into();
+                theme.secondary_active = rgb(0x3d4858).into();
                 theme.secondary_foreground = rgb(0xc0c5ce).into();
+                theme.danger = rgb(0xc42b1c).into();
+                theme.danger_active = rgb(0x9f2115).into();
+                theme.danger_foreground = rgb(0xffffff).into();
                 theme.muted_foreground = rgb(0x929baa).into();
                 theme.border = rgb(0x323a46).into();
                 theme.ring = rgb(0x69768a).into();
@@ -160,16 +176,15 @@ pub fn run() {
                 ),
                 KeyBinding::new(quit, Quit, None),
             ]);
-            cx.bind_keys(
-                [
+            #[cfg(target_os = "macos")]
+            {
+                let numbered_tabs = [
                     "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(index, key)| {
+                ];
+                cx.bind_keys(numbered_tabs.into_iter().enumerate().map(|(index, key)| {
                     KeyBinding::new(key, SelectNumberedTab { number: index + 1 }, Some("Oltty"))
-                }),
-            );
+                }));
+            }
             cx.on_action(|_: &Quit, cx| cx.quit());
             if cfg!(target_os = "macos") {
                 cx.set_menus([Menu::new("Oltty").items([
@@ -217,11 +232,13 @@ struct TerminalWorkspace {
     workspace: Workspace,
     terminals: HashMap<PaneId, Entity<Terminal>>,
     terminal_subscriptions: HashMap<PaneId, Subscription>,
+    exited_panes: HashSet<PaneId>,
     split_states: HashMap<SplitId, Entity<ResizableState>>,
     root_focus: FocusHandle,
     tab_scroll: ScrollHandle,
     revealed_tab: Option<TabId>,
     shell: String,
+    command: Option<String>,
     macos_option_as_alt: MacosOptionAsAlt,
     directory: PathBuf,
     home_directory: Option<PathBuf>,
@@ -245,20 +262,13 @@ impl TerminalWorkspace {
             workspace: Workspace::default(),
             terminals: HashMap::new(),
             terminal_subscriptions: HashMap::new(),
+            exited_panes: HashSet::new(),
             split_states: HashMap::new(),
             root_focus: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
             revealed_tab: None,
-            shell: std::env::var("SHELL")
-                .ok()
-                .filter(|shell| !shell.is_empty())
-                .unwrap_or_else(|| {
-                    if cfg!(windows) {
-                        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
-                    } else {
-                        "/bin/sh".into()
-                    }
-                }),
+            shell: default_shell(),
+            command: config.command,
             macos_option_as_alt: config.macos_option_as_alt,
             directory,
             home_directory,
@@ -274,12 +284,14 @@ impl TerminalWorkspace {
     fn reload_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let config = GhosttyConfig::load();
         apply_typography(&config, cx);
+        self.command = config.command;
         self.macos_option_as_alt = config.macos_option_as_alt;
         self.background = validate_background(config.background);
         // Reload the file even when its path did not change; cancel stale loads.
         self.background_cache
             .update(cx, |cache, cx| cache.clear(window, cx));
-        if cfg!(target_os = "macos") {
+        #[cfg(target_os = "macos")]
+        {
             window.set_traffic_light_position(point(
                 px(12.),
                 px(traffic_light_y(f32::from(cx.theme().mono_font_size))),
@@ -303,10 +315,20 @@ impl TerminalWorkspace {
         // Never use cwd_label: it is display-only and removes control characters.
         let directory = self.spawn_directory(cx);
         let id = self.workspace.allocate_pane();
-        match Terminal::spawn(&self.shell, &directory, self.macos_option_as_alt, cx) {
+        match Terminal::spawn(
+            &self.shell,
+            self.command.as_deref(),
+            &directory,
+            self.macos_option_as_alt,
+            cx,
+        ) {
             Ok(terminal) => {
-                let subscription =
-                    cx.subscribe(&terminal, |_, _, _: &MetadataChanged, cx| cx.notify());
+                let subscription = cx.subscribe(&terminal, move |view, _, event, cx| {
+                    if matches!(event, TerminalEvent::Exited) {
+                        view.exited_panes.insert(id);
+                    }
+                    cx.notify();
+                });
                 self.terminal_subscriptions.insert(id, subscription);
                 self.terminals.insert(id, terminal);
                 self.error = None;
@@ -429,6 +451,7 @@ impl TerminalWorkspace {
     }
 
     fn close_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.exited_panes.remove(&id);
         if self.workspace.close_pane(id) {
             self.terminals.remove(&id);
             self.terminal_subscriptions.remove(&id);
@@ -483,10 +506,22 @@ impl TerminalWorkspace {
     }
 
     fn render_title_bar(&mut self, window: &Window, cx: &mut Context<Self>) -> TitleBar {
-        let leading_padding = px(if cfg!(target_os = "macos") { 84. } else { 12. });
-        let trailing_padding = px(PANEL_GAP);
+        let leading_padding = px(if cfg!(target_os = "macos") {
+            TRAFFIC_LIGHTS_RIGHT
+        } else {
+            PANEL_GAP
+        });
+        let trailing_padding = px(if cfg!(windows) { 0. } else { PANEL_GAP });
+        // gpui-component appends three fixed-width Windows caption buttons
+        // after this custom header. Keep them inside the viewport even when
+        // the tab strip grows to its maximum width.
+        let caption_controls_width = if cfg!(windows) {
+            TITLE_BAR_HEIGHT * 3.
+        } else {
+            px(0.)
+        };
         let header_width =
-            (window.viewport_size().width - leading_padding - trailing_padding).max(px(0.));
+            (window.viewport_size().width - leading_padding - caption_controls_width).max(px(0.));
         let scrolling = cx.weak_entity();
         let active_tab = self.workspace.active().map(|tab| tab.id);
         let tabs: Vec<_> = self
@@ -513,6 +548,7 @@ impl TerminalWorkspace {
             px(0.)
         };
         let max_tab_width = (header_width
+            - trailing_padding
             - menu_width
             - new_tab_button_size
             - px(TITLE_BAR_DRAG_GAP + NEW_TAB_BUTTON_GAP))
@@ -520,33 +556,36 @@ impl TerminalWorkspace {
         // Measure the actual Kbd text instead of reserving several font-size
         // multiples on both sides. Include Kbd's px_1 padding/min_w_5 and the
         // 20px close-button slot, leaving space around both floating controls.
-        let control_width = (1..=9)
-            .map(|number| {
-                let text = Kbd::format(&Keystroke {
-                    modifiers: Modifiers {
-                        platform: true,
-                        ..Modifiers::default()
-                    },
-                    key: number.to_string(),
-                    key_char: None,
-                });
-                let run = TextRun {
-                    len: text.len(),
-                    font: font(cx.theme().mono_font_family.clone()),
-                    color: cx.theme().tab_foreground,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                window
-                    .text_system()
-                    .shape_line(text.into(), cx.theme().mono_font_size, &[run], None)
-                    .width
-                    + window.rem_size() * 0.5
-            })
-            .fold(px(20.).max(window.rem_size() * 1.25), |max, width| {
-                max.max(width)
-            });
+        let minimum_control_width = px(20.).max(window.rem_size() * 1.25);
+        let control_width = if cfg!(target_os = "macos") {
+            (1..=9)
+                .map(|number| {
+                    let text = Kbd::format(&Keystroke {
+                        modifiers: Modifiers {
+                            platform: true,
+                            ..Modifiers::default()
+                        },
+                        key: number.to_string(),
+                        key_char: None,
+                    });
+                    let run = TextRun {
+                        len: text.len(),
+                        font: font(cx.theme().mono_font_family.clone()),
+                        color: cx.theme().tab_foreground,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    window
+                        .text_system()
+                        .shape_line(text.into(), cx.theme().mono_font_size, &[run], None)
+                        .width
+                        + window.rem_size() * 0.5
+                })
+                .fold(minimum_control_width, |max, width| max.max(width))
+        } else {
+            minimum_control_width
+        };
         let control_inset = control_width + px(TAB_DIRECTORY_SIDE_GAP);
         // Underline's built-in gap is 10px for XSmall and 12px for Small.
         let tab_gap = px(if compact { 10. } else { 12. });
@@ -596,7 +635,7 @@ impl TerminalWorkspace {
             let text_shadow =
                 Hsla::from(rgb(0x000000)).opacity(crate::appearance::TAB_TEXT_SHADOW_OPACITY);
             let shadow_offset = px(crate::appearance::TAB_TEXT_SHADOW_OFFSET_Y);
-            // Read the registered binding instead of fabricating a shortcut.
+            // Resolve the registered binding before choosing its display form.
             // Unbound tabs have no prefix, not even an ordinal placeholder.
             let shortcut_hint =
                 Kbd::binding_for_action(&SelectNumberedTab { number }, Some("Oltty"), window).map(
@@ -733,7 +772,6 @@ impl TerminalWorkspace {
         TitleBar::new()
             .h(px(title_bar_height(font_size)))
             .pl(leading_padding)
-            .pr(trailing_padding)
             .bg(cx.theme().transparent)
             .border_b_0()
             .child(
@@ -744,35 +782,47 @@ impl TerminalWorkspace {
                     .flex_1()
                     .min_w_0()
                     .max_w(header_width)
+                    .pr(trailing_padding)
                     .when(cfg!(windows), |header| {
                         let action_context = self.root_focus.clone();
                         let workspace = cx.weak_entity();
                         header.child(
-                            Button::new("application-menu")
-                                .custom(
-                                    ButtonCustomVariant::new(cx).foreground(rgb(0xc9d1df).into()),
-                                )
-                                .with_size(ComponentSize::Size(px(NEW_TAB_ICON_SIZE / 0.75)))
-                                .size(new_tab_button_size)
+                            div()
                                 .flex_none()
-                                .icon(gpui_kit::assets::IconName::Menu)
-                                .accessibility_label("菜单")
-                                .tab_stop(false)
-                                .dropdown_menu(move |menu, _, _| {
-                                    menu.action_context(action_context.clone())
-                                        .menu("Reload Config", Box::new(ReloadConfig))
-                                })
-                                .on_open_change(move |open, window, cx| {
-                                    if !open {
-                                        let workspace = workspace.clone();
-                                        // Let the menu finish restoring its own focus first.
-                                        window.defer(cx, move |window, cx| {
-                                            let _ = workspace.update(cx, |view, cx| {
-                                                view.focus_active_terminal(window, cx);
-                                            });
-                                        });
-                                    }
-                                }),
+                                .size(new_tab_button_size)
+                                // DropdownMenu adds a wrapper around its trigger. Occlude
+                                // at the outer boundary so Windows cannot return HTCAPTION.
+                                .occlude()
+                                .child(
+                                    Button::new("application-menu")
+                                        .custom(
+                                            ButtonCustomVariant::new(cx)
+                                                .foreground(rgb(0xc9d1df).into()),
+                                        )
+                                        .with_size(ComponentSize::Size(
+                                            px(NEW_TAB_ICON_SIZE / 0.75),
+                                        ))
+                                        .size(new_tab_button_size)
+                                        .flex_none()
+                                        .icon(gpui_kit::assets::IconName::Menu)
+                                        .accessibility_label("菜单")
+                                        .tab_stop(false)
+                                        .dropdown_menu(move |menu, _, _| {
+                                            menu.action_context(action_context.clone())
+                                                .menu("Reload Config", Box::new(ReloadConfig))
+                                        })
+                                        .on_open_change(move |open, window, cx| {
+                                            if !open {
+                                                let workspace = workspace.clone();
+                                                // Let the menu finish restoring its own focus first.
+                                                window.defer(cx, move |window, cx| {
+                                                    let _ = workspace.update(cx, |view, cx| {
+                                                        view.focus_active_terminal(window, cx);
+                                                    });
+                                                });
+                                            }
+                                        }),
+                                ),
                         )
                     })
                     // Plain spacers remain part of TitleBar's drag surface.
@@ -836,6 +886,7 @@ impl TerminalWorkspace {
                             .icon(gpui_kit::assets::IconName::CircleFadingPlus)
                             .accessibility_label("新建标签")
                             .tab_stop(false)
+                            .occlude()
                             .on_click(cx.listener(|view, _, window, cx| {
                                 cx.stop_propagation();
                                 view.add_tab(window, cx);
@@ -967,6 +1018,10 @@ impl TerminalWorkspace {
 
 impl Render for TerminalWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let exited_panes: Vec<_> = self.exited_panes.drain().collect();
+        for pane in exited_panes {
+            self.close_pane(pane, window, cx);
+        }
         let title_bar = self.render_title_bar(window, cx);
         let image_fit = match self.background.fit {
             BackgroundFit::Contain => ObjectFit::Contain,

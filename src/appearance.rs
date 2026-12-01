@@ -29,6 +29,8 @@ pub const TAB_DIRECTORY_MAX_WIDTH: f32 = 128.;
 pub const TAB_PREFERRED_WIDTH: f32 = 260.;
 // Standard AppKit traffic-light button frame height (not its painted circle).
 pub const TRAFFIC_LIGHT_HEIGHT: f32 = 14.;
+// Three 14px frames at x=12 with the standard 6px spacing end at x=66.
+pub const TRAFFIC_LIGHTS_RIGHT: f32 = 66.;
 
 pub fn tab_height(font_size: f32) -> f32 {
     if font_size <= 16. { 26. } else { 30. }

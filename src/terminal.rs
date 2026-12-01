@@ -61,6 +61,7 @@ enum Output {
     Bytes(Vec<u8>),
     Error(String),
     Eof,
+    Exited,
 }
 
 struct Session {
@@ -71,6 +72,7 @@ struct Session {
 impl Session {
     fn spawn(
         shell: &str,
+        configured_command: Option<&str>,
         cwd: &Path,
         size: PtySize,
     ) -> Result<(Self, async_channel::Receiver<Output>), String> {
@@ -81,7 +83,28 @@ impl Session {
         // Obtain IO handles before spawning so a failed setup cannot orphan a child.
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-        let mut command = CommandBuilder::new(shell);
+        let mut command = match configured_command {
+            Some(command) if command.starts_with("direct:") => {
+                let program = command["direct:".len()..].trim();
+                if program.is_empty() {
+                    return Err("Ghostty command direct: value is empty".into());
+                }
+                CommandBuilder::new(program)
+            }
+            Some(command) => {
+                let command = command.strip_prefix("shell:").unwrap_or(command).trim();
+                if command.is_empty() {
+                    return Err("Ghostty command value is empty".into());
+                }
+                let mut builder = CommandBuilder::new(shell);
+                #[cfg(target_os = "windows")]
+                builder.args(["/S", "/C", command]);
+                #[cfg(not(target_os = "windows"))]
+                builder.args(["-c", command]);
+                builder
+            }
+            None => CommandBuilder::new(shell),
+        };
         command.cwd(cwd);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
@@ -99,6 +122,7 @@ impl Session {
         // output indefinitely when the UI is busy. Reader never touches GPUI/FFI.
         let (output, receiver) = async_channel::bounded(64);
         let errors = output.clone();
+        let exits = output.clone();
         thread::Builder::new()
             .name("oltty-pty-write".into())
             .spawn(move || {
@@ -122,7 +146,13 @@ impl Session {
         thread::Builder::new()
             .name("oltty-pty-wait".into())
             .spawn(move || {
-                let _ = child.wait();
+                if let Err(error) = child.wait() {
+                    let _ = exits.send_blocking(Output::Error(error.to_string()));
+                }
+                // ConPTY may keep its output pipe open after the child exits.
+                // Report process termination directly instead of waiting for
+                // the reader thread to observe EOF.
+                let _ = exits.send_blocking(Output::Exited);
             })
             .map_err(|e| e.to_string())?;
         thread::Builder::new()
@@ -182,6 +212,7 @@ impl Drop for Session {
 
 struct PendingSession {
     shell: String,
+    command: Option<String>,
     cwd: PathBuf,
     scheduled: bool,
 }
@@ -250,12 +281,16 @@ pub struct Terminal {
     _output_task: Option<Task<()>>,
 }
 
-pub struct MetadataChanged;
-impl EventEmitter<MetadataChanged> for Terminal {}
+pub enum TerminalEvent {
+    MetadataChanged,
+    Exited,
+}
+impl EventEmitter<TerminalEvent> for Terminal {}
 
 impl Terminal {
     pub fn spawn<V: 'static>(
         shell: &str,
+        command: Option<&str>,
         cwd: &Path,
         macos_option_as_alt: MacosOptionAsAlt,
         cx: &mut Context<V>,
@@ -270,6 +305,7 @@ impl Terminal {
         let line_height = grid_line_height(cx.theme().mono_font_size);
         let pending_session = PendingSession {
             shell: shell.into(),
+            command: command.map(Into::into),
             cwd: cwd.into(),
             scheduled: false,
         };
@@ -315,12 +351,17 @@ impl Terminal {
         };
         // Consuming the request makes launch one-shot, including on failure.
         // The blank VT has already been resized to exactly this PTY grid.
-        match Session::spawn(&pending.shell, &pending.cwd, size) {
+        match Session::spawn(
+            &pending.shell,
+            pending.command.as_deref(),
+            &pending.cwd,
+            size,
+        ) {
             Ok((session, output)) => {
                 self.session = Some(session);
                 self._output_task = Some(cx.spawn(async move |this, cx| {
                     while let Ok(message) = output.recv().await {
-                        let eof = matches!(message, Output::Eof);
+                        let exited = matches!(message, Output::Exited);
                         if this
                             .update(cx, |terminal: &mut Self, cx| {
                                 match message {
@@ -333,11 +374,17 @@ impl Terminal {
                                         if terminal.snapshot.cwd != previous_cwd
                                             || terminal.snapshot.background != previous_background
                                         {
-                                            cx.emit(MetadataChanged);
+                                            cx.emit(TerminalEvent::MetadataChanged);
                                         }
                                     }
                                     Output::Error(error) => terminal.error = Some(error),
-                                    Output::Eof => terminal.exited = true,
+                                    // Stream closure and process termination are
+                                    // independent, especially under ConPTY.
+                                    Output::Eof => {}
+                                    Output::Exited => {
+                                        terminal.exited = true;
+                                        cx.emit(TerminalEvent::Exited);
+                                    }
                                 }
                                 cx.notify();
                             })
@@ -345,7 +392,7 @@ impl Terminal {
                         {
                             break;
                         }
-                        if eof {
+                        if exited {
                             break;
                         }
                     }
@@ -806,7 +853,7 @@ impl Render for Terminal {
             }
             self.refresh();
             if self.snapshot.background != previous_background {
-                cx.emit(MetadataChanged);
+                cx.emit(TerminalEvent::MetadataChanged);
             }
         }
         let view = cx.entity();

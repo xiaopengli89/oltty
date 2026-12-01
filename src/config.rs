@@ -12,6 +12,7 @@ pub struct GhosttyConfig {
     pub size: f32,
     pub background: BackgroundImage,
     pub macos_option_as_alt: MacosOptionAsAlt,
+    pub command: Option<String>,
     family_set: bool,
 }
 
@@ -84,6 +85,7 @@ impl Default for GhosttyConfig {
             size: 12.,
             background: BackgroundImage::default(),
             macos_option_as_alt: MacosOptionAsAlt::default(),
+            command: None,
             family_set: false,
         }
     }
@@ -118,6 +120,13 @@ impl GhosttyConfig {
         let mut directories = Vec::new();
         if let Some(xdg) = xdg {
             directories.push(xdg.join("ghostty"));
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(app_data) = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            directories.push(app_data.join("ghostty"));
         }
         if cfg!(target_os = "macos") {
             if let Some(home) = &home {
@@ -213,6 +222,10 @@ impl GhosttyConfig {
                             self.macos_option_as_alt
                         }
                     };
+                }
+                "command" => {
+                    let value = unquote(value).trim();
+                    self.command = (!value.is_empty()).then(|| value.into());
                 }
                 "background-image" => {
                     let value = unquote(value);
