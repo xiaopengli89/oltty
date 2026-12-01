@@ -1,0 +1,14 @@
+[package]
+name = "oltty"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+
+[[bin]]
+name = "oltty"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "=0.11.0"
+portable-pty = "=0.9.0"
+async-channel = "2"
