@@ -8,15 +8,14 @@ use crate::{
         NEW_TAB_BUTTON_GAP, NEW_TAB_ICON_SIZE, PANEL_GAP, PANEL_RADIUS, PANEL_TOP_GAP,
         TAB_BACKGROUND, TAB_DIRECTORY_MAX_WIDTH, TAB_DIRECTORY_MIN_WIDTH, TAB_DIRECTORY_SIDE_GAP,
         TAB_OPACITY, TAB_PREFERRED_WIDTH, TAB_SELECTED_BACKGROUND, TAB_SELECTED_OPACITY,
-        TAB_UNDERLINE_COLOR, TITLE_BAR_DRAG_GAP, TRAFFIC_LIGHTS_RIGHT, WINDOW_BACKGROUND,
-        abbreviate_home, tab_directory, tab_height, title_bar_height, traffic_light_y,
+        TAB_UNDERLINE_COLOR, TITLE_BAR_DRAG_GAP, WINDOW_BACKGROUND, abbreviate_home, tab_directory,
+        tab_height, title_bar_height, traffic_light_y,
     },
     terminal::{Terminal, TerminalEvent},
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Sizable, Size as ComponentSize, TITLE_BAR_HEIGHT, Theme,
-    ThemeMode, TitleBar,
+    ActiveTheme, Icon, IconName, Sizable, Size as ComponentSize, Theme, ThemeMode, TitleBar,
     button::{Button, ButtonCustomVariant, ButtonVariants},
     kbd::Kbd,
     menu::DropdownMenu,
@@ -506,22 +505,7 @@ impl TerminalWorkspace {
     }
 
     fn render_title_bar(&mut self, window: &Window, cx: &mut Context<Self>) -> TitleBar {
-        let leading_padding = px(if cfg!(target_os = "macos") {
-            TRAFFIC_LIGHTS_RIGHT
-        } else {
-            PANEL_GAP
-        });
         let trailing_padding = px(if cfg!(windows) { 0. } else { PANEL_GAP });
-        // gpui-component appends three fixed-width Windows caption buttons
-        // after this custom header. Keep them inside the viewport even when
-        // the tab strip grows to its maximum width.
-        let caption_controls_width = if cfg!(windows) {
-            TITLE_BAR_HEIGHT * 3.
-        } else {
-            px(0.)
-        };
-        let header_width =
-            (window.viewport_size().width - leading_padding - caption_controls_width).max(px(0.));
         let scrolling = cx.weak_entity();
         let active_tab = self.workspace.active().map(|tab| tab.id);
         let tabs: Vec<_> = self
@@ -547,7 +531,9 @@ impl TerminalWorkspace {
         } else {
             px(0.)
         };
-        let max_tab_width = (header_width
+        // TitleBar itself reserves platform controls and constrains this child.
+        // This upper bound only subtracts controls owned by oltty.
+        let max_tab_width = (window.viewport_size().width
             - trailing_padding
             - menu_width
             - new_tab_button_size
@@ -609,9 +595,12 @@ impl TerminalWorkspace {
                 ComponentSize::Small
             })
             .flex_none()
-            .w(bar_width)
+            // Use the width actually assigned by TitleBar, capped for a short
+            // tab list. Otherwise the outer viewport merely clips this bar
+            // and its ScrollHandle sees no overflow to scroll.
+            .w_full()
             .min_w_0()
-            .max_w(max_tab_width)
+            .max_w(bar_width)
             .h(px(tab_height(font_size)))
             .bg(cx.theme().transparent)
             // Keep each tab on one line, including while the group overflows.
@@ -771,7 +760,6 @@ impl TerminalWorkspace {
         }
         TitleBar::new()
             .h(px(title_bar_height(font_size)))
-            .pl(leading_padding)
             .bg(cx.theme().transparent)
             .border_b_0()
             .child(
@@ -779,9 +767,12 @@ impl TerminalWorkspace {
                     .flex()
                     .items_center()
                     .h_full()
+                    // TitleBar's intermediate bar does not shrink. Give this
+                    // flex child a zero basis so its intrinsic TabBar width
+                    // cannot push the trailing caption controls off-screen.
+                    .w_0()
                     .flex_1()
                     .min_w_0()
-                    .max_w(header_width)
                     .pr(trailing_padding)
                     .when(cfg!(windows), |header| {
                         let action_context = self.root_focus.clone();
