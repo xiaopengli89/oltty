@@ -10,6 +10,8 @@ pub struct GhosttyConfig {
     pub family: String,
     /// Ghostty points: logical pixels on macOS, converted at 96 DPI elsewhere.
     pub size: f32,
+    /// Window RGB background; None retains the original window color.
+    pub background_color: Option<u32>,
     pub background: BackgroundImage,
     pub macos_option_as_alt: MacosOptionAsAlt,
     pub command: Option<String>,
@@ -83,6 +85,7 @@ impl Default for GhosttyConfig {
         Self {
             family: default_family().into(),
             size: 12.,
+            background_color: None,
             background: BackgroundImage::default(),
             macos_option_as_alt: MacosOptionAsAlt::default(),
             command: None,
@@ -227,6 +230,16 @@ impl GhosttyConfig {
                     let value = unquote(value).trim();
                     self.command = (!value.is_empty()).then(|| value.into());
                 }
+                "background" => {
+                    let value = unquote(value);
+                    if value.is_empty() {
+                        self.background_color = None;
+                    } else if let Some(color) = parse_color(value) {
+                        self.background_color = Some(color);
+                    } else {
+                        eprintln!("Invalid background: {value}");
+                    }
+                }
                 "background-image" => {
                     let value = unquote(value);
                     self.background.path = if value.is_empty() {
@@ -277,4 +290,23 @@ impl GhosttyConfig {
             self.size * 96. / 72.
         }
     }
+}
+
+fn parse_color(value: &str) -> Option<u32> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rgb {
+        r: u8,
+        g: u8,
+        b: u8,
+    }
+    unsafe extern "C" {
+        fn ghostty_color_parse(value: *const std::ffi::c_char, len: usize, out: *mut Rgb) -> i32;
+    }
+    let mut color = Rgb::default();
+    // SAFETY: input is valid for len bytes; Rgb matches GhosttyColorRgb in
+    // libghostty-vt 1.0.2. Reuse its hex syntax and embedded X11 name table.
+    let result = unsafe { ghostty_color_parse(value.as_ptr().cast(), value.len(), &mut color) };
+    (result == 0)
+        .then(|| (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b))
 }

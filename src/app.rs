@@ -246,6 +246,7 @@ struct TerminalWorkspace {
     home_directory: Option<PathBuf>,
     error: Option<String>,
     background: BackgroundImage,
+    background_color: u32,
     background_cache: Entity<RetainAllImageCache>,
 }
 
@@ -276,6 +277,7 @@ impl TerminalWorkspace {
             home_directory,
             error: None,
             background: validate_background(config.background),
+            background_color: config.background_color.unwrap_or(WINDOW_BACKGROUND),
             background_cache: RetainAllImageCache::new(cx),
         };
         view.root_focus.focus(window, cx);
@@ -289,6 +291,7 @@ impl TerminalWorkspace {
         self.command = config.command;
         self.macos_option_as_alt = config.macos_option_as_alt;
         self.background = validate_background(config.background);
+        self.background_color = config.background_color.unwrap_or(WINDOW_BACKGROUND);
         // Reload the file even when its path did not change; cancel stale loads.
         self.background_cache
             .update(cx, |cache, cx| cache.clear(window, cx));
@@ -1047,7 +1050,7 @@ impl Render for TerminalWorkspace {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .bg(rgb(WINDOW_BACKGROUND))
+                .bg(rgb(self.background_color))
                 .text_color(cx.theme().foreground)
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_size(cx.theme().mono_font_size)

@@ -38,11 +38,25 @@ shell ⇄ PTY / Windows ConPTY
   其他平台按 96 DPI 转换，再由 GPUI 处理窗口缩放。
   配置按 XDG 目录、Windows `%LOCALAPPDATA%\ghostty`、macOS Application Support 目录顺序读取，旧 config 在 config.ghostty 前；
   支持带引号字体名、相对路径／~/ 的 config-file 引用、可选引用和循环保护。
-  接入字体、背景图片、command 和 macos-option-as-alt，不加载 Ghostty GUI 主题或其他设置；重复字体族取第一个作为主字体，
+  接入字体、background、背景图片、command 和 macos-option-as-alt，不加载 Ghostty GUI 主题或其他设置；重复字体族取第一个作为主字体，
   command 默认及 shell: 前缀通过当前 shell 执行，direct: 前缀直接启动指定的可执行文件；配置重载仅影响新会话。
   字形回退由 GPUI 处理，未接入 font-feature／font-variation 或独立粗斜体字体配置。
   找不到配置时使用 Menlo／Consolas／monospace，终端缺省 12pt；修改后可通过 Reload Config 重新加载。
-  基础前景／背景使用固定暗色主题，程序的 OSC 颜色覆盖仍由 VT 引擎处理。
+  基础前景／panel 背景使用固定暗色主题，窗口背景可通过 background 配置；程序的 OSC 颜色覆盖仍由 VT 引擎处理。
+
+## 背景颜色
+
+从 Ghostty 配置读取窗口背景颜色，例如：
+
+    background = #282c34
+
+- 复用 libghostty-vt 的颜色解析，支持十六进制（如 #282c34、282c34、#abc）、
+  X11 颜色名（如 black、DeepSkyBlue）以及 rgb:／rgbi: 写法；支持双引号包裹的值。
+- 背景图片绘制在窗口底色上方。panel 背景独立使用其颜色和透明度，具体见下方窗口背景图片说明。
+- 后读取的有效值覆盖此前配置，空值恢复 Oltty 原有的窗口暗色底色；
+  无效颜色记录日志并保留此前解析的值。未配置时使用默认窗口背景色。
+- Reload Config 更新窗口底色，不重启 shell。
+  background-opacity 尚未接入。
 
 ## 窗口背景图片
 
@@ -77,14 +91,15 @@ shell ⇄ PTY / Windows ConPTY
   不对 Tab／panel 整体应用透明度。普通字符、光标、标题文字与描边都不额外降低 alpha；
   仅 shell 指定的 ANSI faint 样式保留终端协议的暗化效果。
   背景比例可在 src/appearance.rs 的透明度常量中调整。
-- 缺失文件或图片加载失败时退回窗口深色底色，不影响会话；配置修改后可通过 Reload Config 重新加载。
+- 缺失文件或图片加载失败时退回配置的 background（未配置时为窗口深色底色），不影响会话；
+  配置修改后可通过 Reload Config 重新加载。
 
 ## 重新加载配置
 
 - Windows 标题栏左侧显示菜单按钮，使用 gpui-kit 下拉菜单，包含 Reload Config。
 - macOS 使用系统菜单栏，在 Oltty 菜单中提供 Reload Config 和 Quit Oltty，不增加窗口内菜单按钮。
 - Reload Config 重新读取默认配置文件及 config-file 引用，更新所有 Tab／panel 的字体族、字号，
-  以及整个窗口的背景图片、图片透明度和 fit；清理图片缓存，同一路径替换图片也可重新加载。
+  以及整个窗口的底色、背景图片、图片透明度和 fit；清理图片缓存，同一路径替换图片也可重新加载。
   字体变化通过现有布局测量同步 VT／PTY 尺寸，保留 shell、输出、cwd、Tab 和分屏状态。
   Windows 下拉菜单关闭后恢复活动终端的输入焦点。
 - 只重新加载当前已支持的配置项；theme／palette 等未接入项仍忽略。
