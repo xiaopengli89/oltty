@@ -205,6 +205,12 @@ GPUI 事件不提供左右修饰键信息，左右 Option 通过 macOS 当前会
   复制使用 VT 原生纯文本格式化，处理软换行与字素，不拼接可见网格字符，也不复制 ANSI 转义。
   只在用户按复制快捷键时写系统剪贴板，无选区时不改剪贴板；Ctrl+C 仍发送给 shell。
 - shell 默认使用 SHELL；Unix 缺省 /bin/sh，Windows 缺省 COMSPEC／cmd.exe。
+  macOS 在创建 UI／PTY 线程前初始化 locale：LANG 缺失或为空时，从系统语言和地区
+  使用 objc2／Foundation 的 NSLocale 补齐如 zh_CN.UTF-8 的 LANG；读取失败则补齐
+  en_US.UTF-8。随后调用 setlocale(LC_ALL, "")，失败时回退到 en_US.UTF-8 并更新 LANG；
+  PTY 子进程继承此环境。不设置 LANGUAGE，不维护首选语言列表或名称转换逻辑。
+  不强制覆盖有效的用户 locale，不修改 LC_ALL／LC_CTYPE／LESSCHARSET；显式有效的
+  非 UTF-8 locale 仍需用户自行调整。Windows 编码环境保持不变，终端数据流仍使用 UTF-8。
   首个会话默认使用用户 home（优先 HOME，其次 USERPROFILE，需为有效的绝对目录），
   避免双击 .app 时进入进程的 / 工作目录；命令行启动也使用同样的 home 默认值。
   未找到有效 home 时回退到应用启动工作目录。新建 Tab 和左右／上下 split 继承当前聚焦 panel 的最新 cwd。
