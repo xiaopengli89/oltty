@@ -1004,13 +1004,56 @@ impl Render for Terminal {
                 let lines = terminal.scroll_remainder.trunc() as isize;
                 terminal.scroll_remainder -= lines as f32;
                 if lines != 0 {
-                    terminal.engine.scroll(lines);
-                    if terminal.selection_dragging {
-                        if let Some(position) = terminal.selection_pointer {
-                            terminal.update_selection_drag(position, window);
+                    let local = event.position - terminal.bounds.origin;
+                    let scale = window.scale_factor();
+                    let position = (f32::from(local.x) * scale, f32::from(local.y) * scale);
+                    let screen = (
+                        (f32::from(terminal.bounds.size.width) * scale).round() as u32,
+                        (f32::from(terminal.bounds.size.height) * scale).round() as u32,
+                    );
+                    let cell = (
+                        terminal.metrics.0.round() as u32,
+                        terminal.metrics.1.round() as u32,
+                    );
+                    let mods = u16::from(event.modifiers.shift)
+                        | (u16::from(event.modifiers.control) << 1)
+                        | (u16::from(event.modifiers.alt) << 2);
+                    let mut encoded = Vec::new();
+                    for _ in 0..lines.unsigned_abs() {
+                        match terminal
+                            .engine
+                            .mouse_scroll(lines < 0, mods, position, screen, cell)
+                        {
+                            Ok(bytes) => encoded.extend(bytes),
+                            Err(error) => {
+                                terminal.error = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    if encoded.is_empty() {
+                        for _ in 0..lines.unsigned_abs() {
+                            match terminal.engine.alternate_scroll(lines < 0) {
+                                Ok(bytes) => encoded.extend(bytes),
+                                Err(error) => {
+                                    terminal.error = Some(error);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if encoded.is_empty() {
+                        terminal.engine.scroll(lines);
+                        if terminal.selection_dragging {
+                            if let Some(position) = terminal.selection_pointer {
+                                terminal.update_selection_drag(position, window);
+                            }
+                        } else {
+                            terminal.refresh();
                         }
                     } else {
-                        terminal.refresh();
+                        terminal.clear_selection();
+                        terminal.write(encoded);
                     }
                     cx.notify();
                 }

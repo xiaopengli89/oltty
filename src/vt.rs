@@ -139,6 +139,23 @@ struct SurfacePosition {
     y: f64,
 }
 #[repr(C)]
+struct MousePosition {
+    x: f32,
+    y: f32,
+}
+#[repr(C)]
+struct MouseEncoderSize {
+    size: usize,
+    screen_width: u32,
+    screen_height: u32,
+    cell_width: u32,
+    cell_height: u32,
+    padding_top: u32,
+    padding_bottom: u32,
+    padding_right: u32,
+    padding_left: u32,
+}
+#[repr(C)]
 struct SelectionBehaviors {
     single_click: i32,
     double_click: i32,
@@ -203,6 +220,17 @@ api! {
     ghostty_key_event_set_mods: (Handle, u16) -> ResultCode,
     ghostty_key_event_set_utf8: (Handle, GhosttyString) -> ResultCode,
     ghostty_key_event_set_unshifted_codepoint: (Handle, u32) -> ResultCode,
+    ghostty_mouse_encoder_new: (*const c_void, *mut Handle) -> ResultCode,
+    ghostty_mouse_encoder_free: (Handle) -> (),
+    ghostty_mouse_encoder_set: (Handle, i32, *const c_void) -> ResultCode,
+    ghostty_mouse_encoder_set_from_terminal: (Handle, Handle) -> ResultCode,
+    ghostty_mouse_encoder_encode: (Handle, Handle, *mut u8, usize, *mut usize) -> ResultCode,
+    ghostty_mouse_event_new: (*const c_void, *mut Handle) -> ResultCode,
+    ghostty_mouse_event_free: (Handle) -> (),
+    ghostty_mouse_event_set_action: (Handle, i32) -> ResultCode,
+    ghostty_mouse_event_set_button: (Handle, i32) -> ResultCode,
+    ghostty_mouse_event_set_mods: (Handle, u16) -> ResultCode,
+    ghostty_mouse_event_set_position: (Handle, MousePosition) -> ResultCode,
     ghostty_paste_encode: (*mut c_char, usize, bool, *mut u8, usize, *mut usize) -> ResultCode,
     ghostty_terminal_grid_ref: (Handle, GridPoint, *mut GridRef) -> ResultCode,
     ghostty_selection_gesture_new: (*const c_void, *mut Handle) -> ResultCode,
@@ -265,6 +293,8 @@ pub struct Engine {
     cells: Handle,
     encoder: Handle,
     event: Handle,
+    mouse_encoder: Handle,
+    mouse_event: Handle,
     formatter: Handle,
     gesture: Handle,
     selection_press: Handle,
@@ -293,6 +323,20 @@ unsafe extern "C" fn write_pty(_: Handle, userdata: *mut c_void, data: *const u8
 }
 
 impl Engine {
+    fn mode_enabled(&self, mode: u16) -> Result<bool, String> {
+        let mut config = ModeConfig { mode, value: false };
+        // SAFETY: MODE writes the value for the requested DEC mode into the
+        // fixed-layout config without retaining its pointer.
+        check(unsafe {
+            (self.api.ghostty_terminal_get)(
+                self.terminal,
+                DATA_MODE,
+                (&mut config as *mut ModeConfig).cast(),
+            )
+        })?;
+        Ok(config.value)
+    }
+
     pub fn set_cwd(&mut self, cwd: &str) -> Result<(), String> {
         let value = GhosttyString {
             ptr: cwd.as_ptr(),
@@ -351,6 +395,8 @@ impl Engine {
             cells: ptr::null_mut(),
             encoder: ptr::null_mut(),
             event: ptr::null_mut(),
+            mouse_encoder: ptr::null_mut(),
+            mouse_event: ptr::null_mut(),
             formatter: ptr::null_mut(),
             gesture: ptr::null_mut(),
             selection_press: ptr::null_mut(),
@@ -385,6 +431,14 @@ impl Engine {
             check((engine.api.ghostty_key_event_new)(
                 ptr::null(),
                 &mut engine.event,
+            ))?;
+            check((engine.api.ghostty_mouse_encoder_new)(
+                ptr::null(),
+                &mut engine.mouse_encoder,
+            ))?;
+            check((engine.api.ghostty_mouse_event_new)(
+                ptr::null(),
+                &mut engine.mouse_event,
             ))?;
             check((engine.api.ghostty_formatter_terminal_new)(
                 ptr::null(),
@@ -948,6 +1002,93 @@ impl Engine {
             Ok(bytes)
         }
     }
+
+    pub fn mouse_scroll(
+        &mut self,
+        up: bool,
+        mods: u16,
+        position: (f32, f32),
+        screen: (u32, u32),
+        cell: (u32, u32),
+    ) -> Result<Vec<u8>, String> {
+        let geometry = MouseEncoderSize {
+            size: std::mem::size_of::<MouseEncoderSize>(),
+            screen_width: screen.0,
+            screen_height: screen.1,
+            cell_width: cell.0.max(1),
+            cell_height: cell.1.max(1),
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        };
+        // SAFETY: the encoder copies its geometry and event fields. Syncing it
+        // from the terminal makes disabled mouse tracking encode zero bytes.
+        unsafe {
+            check((self.api.ghostty_mouse_encoder_set_from_terminal)(
+                self.mouse_encoder,
+                self.terminal,
+            ))?;
+            check((self.api.ghostty_mouse_encoder_set)(
+                self.mouse_encoder,
+                3, // SIZE
+                (&geometry as *const MouseEncoderSize).cast(),
+            ))?;
+            check((self.api.ghostty_mouse_event_set_action)(
+                self.mouse_event,
+                0, // PRESS
+            ))?;
+            check((self.api.ghostty_mouse_event_set_button)(
+                self.mouse_event,
+                if up { 4 } else { 5 },
+            ))?;
+            check((self.api.ghostty_mouse_event_set_mods)(
+                self.mouse_event,
+                mods,
+            ))?;
+            check((self.api.ghostty_mouse_event_set_position)(
+                self.mouse_event,
+                MousePosition {
+                    x: position.0,
+                    y: position.1,
+                },
+            ))?;
+            let mut bytes = vec![0u8; 128];
+            let mut len = 0usize;
+            let mut code = (self.api.ghostty_mouse_encoder_encode)(
+                self.mouse_encoder,
+                self.mouse_event,
+                bytes.as_mut_ptr(),
+                bytes.len(),
+                &mut len,
+            );
+            if code == -3 && len > bytes.len() {
+                bytes.resize(len, 0);
+                code = (self.api.ghostty_mouse_encoder_encode)(
+                    self.mouse_encoder,
+                    self.mouse_event,
+                    bytes.as_mut_ptr(),
+                    bytes.len(),
+                    &mut len,
+                );
+            }
+            check(code)?;
+            if len > bytes.len() {
+                return Err("Invalid mouse encoder length".into());
+            }
+            bytes.truncate(len);
+            Ok(bytes)
+        }
+    }
+
+    pub fn alternate_scroll(&mut self, up: bool) -> Result<Vec<u8>, String> {
+        let alternate_screen =
+            self.mode_enabled(47)? || self.mode_enabled(1047)? || self.mode_enabled(1049)?;
+        if !alternate_screen || !self.mode_enabled(1007)? {
+            return Ok(Vec::new());
+        }
+        self.key(key_code(if up { "up" } else { "down" }), 0, "", 0, false, 0)
+    }
 }
 
 // OSC 7 stores a file URI, while OSC 9/1337 may store a plain path. Decode
@@ -989,6 +1130,12 @@ impl Drop for Engine {
         // SAFETY: handles are unique, freed once, before the callback userdata
         // is dropped. Partial initialization is OK.
         unsafe {
+            if !self.mouse_event.is_null() {
+                (self.api.ghostty_mouse_event_free)(self.mouse_event);
+            }
+            if !self.mouse_encoder.is_null() {
+                (self.api.ghostty_mouse_encoder_free)(self.mouse_encoder);
+            }
             if !self.selection_drag.is_null() {
                 (self.api.ghostty_selection_gesture_event_free)(self.selection_drag);
             }
