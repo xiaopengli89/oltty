@@ -116,7 +116,7 @@ pub fn run() {
                 theme.tab_active = theme.primary;
                 theme.tab_active_foreground =
                     rgb(crate::appearance::TAB_SELECTED_FOREGROUND).into();
-                theme.tab_foreground = rgb(0x8993a0).into();
+                theme.tab_foreground = rgb(0xb0b8c2).into();
                 // The strip and traffic-light area belong to the window.
                 theme.tab_bar = rgb(WINDOW_BACKGROUND).into();
                 theme.title_bar = theme.tab_bar;
