@@ -27,6 +27,9 @@ const GESTURE_REF: i32 = 1;
 const GESTURE_POSITION: i32 = 2;
 const GESTURE_BEHAVIORS: i32 = 7;
 const GESTURE_GEOMETRY: i32 = 9;
+const GESTURE_VIEWPORT: i32 = 10;
+const GESTURE_DATA_CLICK_COUNT: i32 = 1;
+const GESTURE_DATA_AUTOSCROLL: i32 = 3;
 
 #[repr(C)]
 struct GhosttyString {
@@ -162,6 +165,7 @@ struct SelectionBehaviors {
     triple_click: i32,
 }
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct SelectionGeometry {
     pub columns: u32,
     pub cell_width: u32,
@@ -240,6 +244,7 @@ api! {
     ghostty_selection_gesture_event_free: (Handle) -> (),
     ghostty_selection_gesture_event_set: (Handle, i32, *const c_void) -> ResultCode,
     ghostty_selection_gesture_event: (Handle, Handle, Handle, *mut Selection) -> ResultCode,
+    ghostty_selection_gesture_get: (Handle, Handle, i32, *mut c_void) -> ResultCode,
     ghostty_formatter_terminal_new: (*const c_void, *mut Handle, Handle) -> ResultCode,
     ghostty_formatter_set: (Handle, i32, *const c_void) -> ResultCode,
     ghostty_formatter_format_buf: (Handle, *mut u8, usize, *mut usize) -> ResultCode,
@@ -298,7 +303,9 @@ pub struct Engine {
     formatter: Handle,
     gesture: Handle,
     selection_press: Handle,
+    selection_release: Handle,
     selection_drag: Handle,
+    selection_autoscroll: Handle,
     // Box address stays stable even if Engine moves. The callback never reenters
     // the terminal or blocks on PTY IO; replies are drained after the VT write.
     replies: Box<Vec<u8>>,
@@ -400,7 +407,9 @@ impl Engine {
             formatter: ptr::null_mut(),
             gesture: ptr::null_mut(),
             selection_press: ptr::null_mut(),
+            selection_release: ptr::null_mut(),
             selection_drag: ptr::null_mut(),
+            selection_autoscroll: ptr::null_mut(),
             replies: Box::default(),
         };
         // SAFETY: all out-pointers are valid, NULL allocator selects the default.
@@ -463,8 +472,18 @@ impl Engine {
             ))?;
             check((engine.api.ghostty_selection_gesture_event_new)(
                 ptr::null(),
+                &mut engine.selection_release,
+                1,
+            ))?;
+            check((engine.api.ghostty_selection_gesture_event_new)(
+                ptr::null(),
                 &mut engine.selection_drag,
                 2,
+            ))?;
+            check((engine.api.ghostty_selection_gesture_event_new)(
+                ptr::null(),
+                &mut engine.selection_autoscroll,
+                3,
             ))?;
             check((engine.api.ghostty_terminal_set)(
                 engine.terminal,
@@ -490,14 +509,14 @@ impl Engine {
         std::mem::take(&mut *self.replies)
     }
 
-    pub fn end_selection_drag(&mut self) {
+    pub fn reset_selection_gesture(&mut self) {
         // SAFETY: reset releases only gesture-owned tracked references. The
         // terminal's installed selection has its own tracked endpoints.
         unsafe { (self.api.ghostty_selection_gesture_reset)(self.gesture, self.terminal) };
     }
 
     pub fn clear_selection(&mut self) -> Result<(), String> {
-        self.end_selection_drag();
+        self.reset_selection_gesture();
         // SAFETY: SELECTION accepts NULL to clear the active selection.
         check(unsafe { (self.api.ghostty_terminal_set)(self.terminal, OPT_SELECTION, ptr::null()) })
     }
@@ -544,6 +563,121 @@ impl Engine {
         geometry: SelectionGeometry,
     ) -> Result<(), String> {
         self.selection_event(self.selection_drag, x, y, xpos, ypos, Some(geometry))
+    }
+
+    pub fn release_selection(&mut self, x: u16, y: u16) -> Result<(), String> {
+        unsafe {
+            let mut reference: GridRef = std::mem::zeroed();
+            check((self.api.ghostty_terminal_grid_ref)(
+                self.terminal,
+                GridPoint {
+                    tag: 1, // VIEWPORT
+                    value: PointValue {
+                        coordinate: PointCoordinate { x, y: u32::from(y) },
+                    },
+                },
+                &mut reference,
+            ))?;
+            check((self.api.ghostty_selection_gesture_event_set)(
+                self.selection_release,
+                GESTURE_REF,
+                (&reference as *const GridRef).cast(),
+            ))?;
+            let code = (self.api.ghostty_selection_gesture_event)(
+                self.gesture,
+                self.terminal,
+                self.selection_release,
+                ptr::null_mut(),
+            );
+            if code == -4 { Ok(()) } else { check(code) }
+        }
+    }
+
+    pub fn can_extend_selection(&self) -> Result<bool, String> {
+        unsafe {
+            let mut selection: Selection = std::mem::zeroed();
+            let selection_code = (self.api.ghostty_terminal_get)(
+                self.terminal,
+                DATA_SELECTION,
+                (&mut selection as *mut Selection).cast(),
+            );
+            if selection_code == -4 {
+                return Ok(false);
+            }
+            check(selection_code)?;
+            let mut click_count = 0_u8;
+            check((self.api.ghostty_selection_gesture_get)(
+                self.gesture,
+                self.terminal,
+                GESTURE_DATA_CLICK_COUNT,
+                (&mut click_count as *mut u8).cast(),
+            ))?;
+            Ok(click_count > 0)
+        }
+    }
+
+    pub fn selection_autoscroll_active(&self) -> Result<bool, String> {
+        let mut direction = 0_i32;
+        check(unsafe {
+            (self.api.ghostty_selection_gesture_get)(
+                self.gesture,
+                self.terminal,
+                GESTURE_DATA_AUTOSCROLL,
+                (&mut direction as *mut i32).cast(),
+            )
+        })?;
+        match direction {
+            0 => Ok(false),
+            1 | 2 => Ok(true),
+            _ => Err(format!(
+                "Invalid selection autoscroll direction {direction}"
+            )),
+        }
+    }
+
+    pub fn autoscroll_selection(
+        &mut self,
+        x: u16,
+        y: u16,
+        xpos: f64,
+        ypos: f64,
+        geometry: SelectionGeometry,
+    ) -> Result<(), String> {
+        unsafe {
+            let viewport = PointCoordinate { x, y: u32::from(y) };
+            let position = SurfacePosition { x: xpos, y: ypos };
+            check((self.api.ghostty_selection_gesture_event_set)(
+                self.selection_autoscroll,
+                GESTURE_VIEWPORT,
+                (&viewport as *const PointCoordinate).cast(),
+            ))?;
+            check((self.api.ghostty_selection_gesture_event_set)(
+                self.selection_autoscroll,
+                GESTURE_POSITION,
+                (&position as *const SurfacePosition).cast(),
+            ))?;
+            check((self.api.ghostty_selection_gesture_event_set)(
+                self.selection_autoscroll,
+                GESTURE_GEOMETRY,
+                (&geometry as *const SelectionGeometry).cast(),
+            ))?;
+            let mut selection: Selection = std::mem::zeroed();
+            let code = (self.api.ghostty_selection_gesture_event)(
+                self.gesture,
+                self.terminal,
+                self.selection_autoscroll,
+                &mut selection,
+            );
+            if code == -4 {
+                return Ok(());
+            }
+            check(code)?;
+            check((self.api.ghostty_terminal_set)(
+                self.terminal,
+                OPT_SELECTION,
+                (&selection as *const Selection).cast(),
+            ))
+        }
     }
 
     fn selection_event(
@@ -1138,6 +1272,12 @@ impl Drop for Engine {
             }
             if !self.selection_drag.is_null() {
                 (self.api.ghostty_selection_gesture_event_free)(self.selection_drag);
+            }
+            if !self.selection_autoscroll.is_null() {
+                (self.api.ghostty_selection_gesture_event_free)(self.selection_autoscroll);
+            }
+            if !self.selection_release.is_null() {
+                (self.api.ghostty_selection_gesture_event_free)(self.selection_release);
             }
             if !self.selection_press.is_null() {
                 (self.api.ghostty_selection_gesture_event_free)(self.selection_press);

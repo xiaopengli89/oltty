@@ -7,6 +7,7 @@ use std::{
     rc::Rc,
     sync::mpsc,
     thread,
+    time::Duration,
 };
 
 use gpui::{prelude::*, *};
@@ -372,9 +373,20 @@ pub struct Terminal {
     scrollbar: TerminalScrollHandle,
     selection_dragging: bool,
     selection_pointer: Option<Point<Pixels>>,
+    selection_tick: Option<SelectionTick>,
     error: Option<String>,
     exited: bool,
+    _selection_scroll_task: Option<Task<()>>,
     _output_task: Option<Task<()>>,
+}
+
+#[derive(Clone, Copy)]
+struct SelectionTick {
+    x: u16,
+    y: u16,
+    xpos: f64,
+    ypos: f64,
+    geometry: vt::SelectionGeometry,
 }
 
 pub enum TerminalEvent {
@@ -425,8 +437,10 @@ impl Terminal {
             scrollbar,
             selection_dragging: false,
             selection_pointer: None,
+            selection_tick: None,
             error: None,
             exited: false,
+            _selection_scroll_task: None,
             _output_task: None,
         }))
     }
@@ -540,8 +554,10 @@ impl Terminal {
     fn clear_selection(&mut self) {
         // User input/clicks must not be followed by an older scrollbar request.
         let _ = self.scrollbar.take_requested_row();
+        self._selection_scroll_task = None;
         self.selection_dragging = false;
         self.selection_pointer = None;
+        self.selection_tick = None;
         if let Err(error) = self.engine.clear_selection() {
             self.error = Some(error);
         }
@@ -580,6 +596,24 @@ impl Terminal {
             return;
         };
         self.focus.focus(window, cx);
+        if event.modifiers.shift && event.click_count == 1 {
+            match self.engine.can_extend_selection() {
+                Ok(true) => {
+                    self.selection_dragging = true;
+                    self.selection_pointer = Some(event.position);
+                    self.update_selection_drag(event.position, window, cx);
+                    window.prevent_default();
+                    cx.notify();
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.error = Some(error);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         match self
             .engine
             .begin_selection(x, y, xpos, ypos, event.click_count)
@@ -591,7 +625,8 @@ impl Terminal {
             Err(error) => {
                 self.selection_dragging = false;
                 self.selection_pointer = None;
-                self.engine.end_selection_drag();
+                self.selection_tick = None;
+                self.engine.reset_selection_gesture();
                 self.error = Some(error);
             }
         }
@@ -601,7 +636,12 @@ impl Terminal {
         cx.notify();
     }
 
-    fn update_selection_drag(&mut self, position: Point<Pixels>, window: &Window) {
+    fn update_selection_drag(
+        &mut self,
+        position: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((x, y, xpos, ypos)) = self.selection_position(position, window) else {
             return;
         };
@@ -614,17 +654,91 @@ impl Terminal {
                 .round()
                 .max(1.) as u32,
         };
+        self.selection_tick = Some(SelectionTick {
+            x,
+            y,
+            xpos,
+            ypos,
+            geometry,
+        });
         if let Err(error) = self.engine.drag_selection(x, y, xpos, ypos, geometry) {
             self.error = Some(error);
-            self.end_selection_drag();
+            self.cancel_selection_drag();
+        } else {
+            self.sync_selection_autoscroll(cx);
         }
         self.refresh();
     }
 
-    fn end_selection_drag(&mut self) {
+    fn finish_selection_drag(&mut self, position: Point<Pixels>, window: &Window) {
+        self._selection_scroll_task = None;
+        if let Some((x, y, _, _)) = self.selection_position(position, window) {
+            if let Err(error) = self.engine.release_selection(x, y) {
+                self.error = Some(error);
+                self.engine.reset_selection_gesture();
+            }
+        }
         self.selection_dragging = false;
         self.selection_pointer = None;
-        self.engine.end_selection_drag();
+        self.selection_tick = None;
+    }
+
+    fn cancel_selection_drag(&mut self) {
+        self._selection_scroll_task = None;
+        self.selection_dragging = false;
+        self.selection_pointer = None;
+        self.selection_tick = None;
+        self.engine.reset_selection_gesture();
+    }
+
+    fn sync_selection_autoscroll(&mut self, cx: &mut Context<Self>) {
+        match self.engine.selection_autoscroll_active() {
+            Ok(true) if self._selection_scroll_task.is_none() => self.schedule_selection_scroll(cx),
+            Ok(true) => {}
+            Ok(false) => self._selection_scroll_task = None,
+            Err(error) => {
+                self.error = Some(error);
+                self.cancel_selection_drag();
+            }
+        }
+    }
+
+    fn schedule_selection_scroll(&mut self, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(Duration::from_millis(15));
+        self._selection_scroll_task = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |terminal, cx| terminal.selection_scroll_tick(cx));
+        }));
+    }
+
+    fn selection_scroll_tick(&mut self, cx: &mut Context<Self>) {
+        if !self.selection_dragging {
+            self._selection_scroll_task = None;
+            return;
+        }
+        let Some(tick) = self.selection_tick else {
+            self.cancel_selection_drag();
+            return;
+        };
+        if let Err(error) =
+            self.engine
+                .autoscroll_selection(tick.x, tick.y, tick.xpos, tick.ypos, tick.geometry)
+        {
+            self.error = Some(error);
+            self.cancel_selection_drag();
+            cx.notify();
+            return;
+        }
+        self.refresh();
+        match self.engine.selection_autoscroll_active() {
+            Ok(true) => self.schedule_selection_scroll(cx),
+            Ok(false) => self._selection_scroll_task = None,
+            Err(error) => {
+                self.error = Some(error);
+                self.cancel_selection_drag();
+            }
+        }
+        cx.notify();
     }
 
     fn copy_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1046,7 +1160,7 @@ impl Render for Terminal {
                         terminal.engine.scroll(lines);
                         if terminal.selection_dragging {
                             if let Some(position) = terminal.selection_pointer {
-                                terminal.update_selection_drag(position, window);
+                                terminal.update_selection_drag(position, window, cx);
                             }
                         } else {
                             terminal.refresh();
@@ -1110,9 +1224,9 @@ impl Render for Terminal {
                                     return;
                                 }
                                 if event.dragging() {
-                                    terminal.update_selection_drag(event.position, window);
+                                    terminal.update_selection_drag(event.position, window, cx);
                                 } else {
-                                    terminal.end_selection_drag();
+                                    terminal.finish_selection_drag(event.position, window);
                                 }
                                 cx.notify();
                             });
@@ -1125,8 +1239,8 @@ impl Render for Terminal {
                             }
                             let _ = releasing.update(cx, |terminal, cx| {
                                 if terminal.selection_dragging {
-                                    terminal.update_selection_drag(event.position, window);
-                                    terminal.end_selection_drag();
+                                    terminal.update_selection_drag(event.position, window, cx);
+                                    terminal.finish_selection_drag(event.position, window);
                                     cx.notify();
                                 }
                             });
