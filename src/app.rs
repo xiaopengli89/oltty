@@ -931,12 +931,16 @@ impl TerminalWorkspace {
                     .overflow_hidden()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |view, _, window, cx| {
+                        cx.listener(move |view, event, window, cx| {
                             if view.workspace.focus_pane(id) {
-                                if let Some(terminal) = view.terminals.get(&id).cloned() {
-                                    terminal.update(cx, |terminal, cx| terminal.focus(window, cx));
-                                }
                                 cx.notify();
+                            }
+                            // Start selection across the entire pane, not just
+                            // the character grid inside its two padding layers.
+                            if let Some(terminal) = view.terminals.get(&id).cloned() {
+                                terminal.update(cx, |terminal, cx| {
+                                    terminal.selection_mouse_down(event, window, cx);
+                                });
                             }
                         }),
                     )

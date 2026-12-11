@@ -583,15 +583,15 @@ impl Terminal {
         Some((column, row, f64::from(x) * scale, f64::from(y) * scale))
     }
 
-    fn selection_mouse_down(
+    pub fn selection_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.bounds.contains(&event.position) {
-            return;
-        }
+        // The pane owns hit testing, including both layers of grid padding.
+        // Keep the existing grid reference and raw pointer coordinates;
+        // only the allowed mouse-down area changes, not selection semantics.
         let Some((x, y, xpos, ypos)) = self.selection_position(event.position, window) else {
             return;
         };
@@ -631,7 +631,6 @@ impl Terminal {
             }
         }
         self.refresh();
-        // Keep bubbling: the parent pane updates the workspace's active pane.
         window.prevent_default();
         cx.notify();
     }
@@ -1099,7 +1098,6 @@ impl Render for Terminal {
             .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::selection_mouse_down))
             .on_action(cx.listener(|terminal, _: &TerminalCopy, window, cx| {
                 terminal.copy_selection(window, cx);
             }))
